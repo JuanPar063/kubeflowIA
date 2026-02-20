@@ -1,0 +1,119 @@
+# argo-rbac.yaml
+# Permisos que necesita Argo Workflows para:
+#   1. Ejecutar workflows en el namespace "argo"
+#   2. Crear Deployments, Services e Ingresses en el namespace "serving"
+#      (necesario para el step "deploy" del WorkflowTemplate)
+#   3. Gestionar PersistentVolumeClaims (PVC compartido entre steps)
+#
+# Aplica con: kubectl apply -f k8s/rbac/argo-rbac.yaml
+
+---
+# ServiceAccount que usan todos los workflows de la plataforma
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: argo-workflow-sa
+  namespace: argo
+
+---
+# Role en el namespace "argo": permisos para gestionar el propio workflow
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: argo-workflow-role
+  namespace: argo
+rules:
+  - apiGroups: ["argoproj.io"]
+    resources:
+      - workflows
+      - workflowtemplates
+      - workflowartifactgctasks
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources:
+      - pods
+      - pods/log
+      - pods/exec
+      - configmaps
+      - secrets
+      - persistentvolumeclaims
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources:
+      - serviceaccounts
+    verbs: ["get", "list"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: argo-workflow-rolebinding
+  namespace: argo
+subjects:
+  - kind: ServiceAccount
+    name: argo-workflow-sa
+    namespace: argo
+roleRef:
+  kind: Role
+  apiGroup: rbac.authorization.k8s.io
+  name: argo-workflow-role
+
+---
+# ClusterRole para crear recursos en el namespace "serving"
+# (el step "deploy" hace kubectl apply de Deployment+Service+Ingress)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: argo-serving-deployer
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["services", "namespaces"]
+    verbs: ["get", "list", "create", "update", "patch", "delete"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingresses"]
+    verbs: ["get", "list", "create", "update", "patch", "delete"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: argo-serving-deployer-binding
+subjects:
+  - kind: ServiceAccount
+    name: argo-workflow-sa
+    namespace: argo
+roleRef:
+  kind: ClusterRole
+  apiGroup: rbac.authorization.k8s.io
+  name: argo-serving-deployer
+
+---
+# Role en el namespace "argo-events" para que el Sensor pueda
+# crear workflows (submit WorkflowTemplate)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: argo-events-sensor-role
+  namespace: argo
+rules:
+  - apiGroups: ["argoproj.io"]
+    resources: ["workflows"]
+    verbs: ["create", "patch"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: argo-events-sensor-rolebinding
+  namespace: argo
+subjects:
+  - kind: ServiceAccount
+    name: argo-events-sa          # ServiceAccount que usa el Sensor
+    namespace: argo-events
+roleRef:
+  kind: Role
+  apiGroup: rbac.authorization.k8s.io
+  name: argo-events-sensor-role

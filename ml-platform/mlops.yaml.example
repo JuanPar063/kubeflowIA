@@ -1,0 +1,45 @@
+# mlops.yaml — Archivo de configuración del pipeline
+# Sube este archivo junto a tu notebook.ipynb en la raíz de tu repositorio GitHub.
+
+version: "1.0"
+
+project:
+  name: "mi-modelo"
+  notebook: "notebook.ipynb"
+
+pipeline:
+  stages:
+    - name: preprocessing
+      enabled: true
+      tag: "preprocess"
+
+    - name: processing
+      enabled: true
+      tag: "process"
+
+    - name: training
+      enabled: true
+      tag: "train"
+
+    - name: evaluation
+      enabled: true
+      tag: "evaluate"
+      # El pipeline fallará si las métricas no alcanzan estos umbrales
+      thresholds:
+        accuracy: 0.70
+        f1_score: 0.65
+
+    - name: deployment
+      enabled: true
+      tag: "save-model"
+
+# Parámetros que Papermill inyectará en la celda con tag "parameters"
+parameters:
+  epochs: 10
+  learning_rate: 0.001
+  test_size: 0.2
+
+resources:
+  memory: "4Gi"
+  cpu: "2"
+  gpu: 0        # Cambiar a 1 si tu nodo tiene GPU y usas PyTorch

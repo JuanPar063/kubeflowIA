@@ -1,0 +1,66 @@
+# sensor.yaml
+# Sensor de Argo Events: escucha eventos del EventSource y dispara
+# el WorkflowTemplate "ml-auto-deploy" con los parámetros correctos.
+#
+# IMPORTANTE: Este archivo es una PLANTILLA por usuario.
+# El backend sustituye {{USER_ID}}, {{GITHUB_REPO_URL}} al crear el recurso.
+# Ver backend/services/kubernetes.py → create_user_pipeline()
+#
+# Aplica con: kubectl apply -f k8s/argo-events/sensor.yaml
+
+apiVersion: argoproj.io/v1alpha1
+kind: Sensor
+metadata:
+  name: github-sensor-{{USER_ID}}
+  namespace: argo-events
+  labels:
+    app.kubernetes.io/managed-by: ml-platform
+    ml-platform/user-id: "{{USER_ID}}"
+spec:
+  eventBusName: default
+
+  # ServiceAccount con permisos para crear Workflows en namespace "argo"
+  template:
+    serviceAccountName: argo-events-sa
+
+  # Dependencias: esperar el evento del EventSource de este usuario
+  dependencies:
+    - name: github-dep
+      eventSourceName: github-eventsource-{{USER_ID}}
+      eventName: github-push-{{USER_ID}}
+
+  # Trigger: crear un Workflow a partir del WorkflowTemplate
+  triggers:
+    - template:
+        name: trigger-ml-pipeline
+        argoWorkflow:
+          # Namespace donde se ejecutan los workflows
+          namespace: argo
+          # Acción: crear un nuevo Workflow (cada push = un nuevo run)
+          operation: submit
+          source:
+            resource:
+              apiVersion: argoproj.io/v1alpha1
+              kind: Workflow
+              metadata:
+                generateName: ml-pipeline-{{USER_ID}}-
+                namespace: argo
+                labels:
+                  ml-platform/user-id: "{{USER_ID}}"
+              spec:
+                workflowTemplateRef:
+                  name: ml-auto-deploy
+                # Parámetros pasados al WorkflowTemplate
+                arguments:
+                  parameters:
+                    - name: repo-url
+                      value: "{{GITHUB_REPO_URL}}"
+                    - name: user-id
+                      value: "{{USER_ID}}"
+
+      # Parámetros tomados del evento GitHub (opcional: enriquecer con datos del push)
+      parameters:
+        - src:
+            dependencyName: github-dep
+            dataKey: body.repository.clone_url
+          dest: spec.arguments.parameters.0.value

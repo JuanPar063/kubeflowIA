@@ -1,0 +1,13 @@
+# namespace.yaml
+# Crea el namespace "serving" donde se despliegan los modelos de los usuarios.
+# Cada modelo tiene su propio Deployment, Service e Ingress en este namespace.
+#
+# Aplica con: kubectl apply -f k8s/serving/namespace.yaml
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: serving
+  labels:
+    app.kubernetes.io/managed-by: ml-platform
+    purpose: model-serving

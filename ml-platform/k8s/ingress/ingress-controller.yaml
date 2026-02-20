@@ -1,0 +1,78 @@
+# ingress-controller.yaml
+# Configura el Nginx Ingress Controller para la plataforma.
+#
+# Este archivo crea:
+#   1. IngressClass "nginx" → class por defecto del cluster
+#   2. Ingress de la API principal del backend
+#      https://api.tuplataforma.com → backend:8000
+#
+# Los Ingresses de los modelos individuales (por usuario) se crean
+# dinámicamente por Argo Workflows en el step "deploy".
+#
+# Pre-requisito: instalar el Nginx Ingress Controller
+#   kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/controller-v1.10.1/deploy/static/provider/cloud/deploy.yaml
+#
+# Aplica con: kubectl apply -f k8s/ingress/ingress-controller.yaml
+
+---
+# IngressClass que marca nginx como controlador de ingress por defecto
+apiVersion: networking.k8s.io/v1
+kind: IngressClass
+metadata:
+  name: nginx
+  annotations:
+    ingressclass.kubernetes.io/is-default-class: "true"
+spec:
+  controller: k8s.io/ingress-nginx
+
+---
+# Ingress para el backend de la plataforma (API pública + WebSocket)
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: platform-backend-ingress
+  namespace: default
+  annotations:
+    nginx.ingress.kubernetes.io/rewrite-target: /
+    # WebSocket support para /ws/
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    nginx.ingress.kubernetes.io/configuration-snippet: |
+      proxy_set_header Upgrade $http_upgrade;
+      proxy_set_header Connection "upgrade";
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: api.tuplataforma.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: ml-platform-backend
+                port:
+                  number: 8000
+
+---
+# Ingress para el dashboard React (frontend)
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: platform-frontend-ingress
+  namespace: default
+  annotations:
+    nginx.ingress.kubernetes.io/rewrite-target: /
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: app.tuplataforma.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: ml-platform-frontend
+                port:
+                  number: 3000

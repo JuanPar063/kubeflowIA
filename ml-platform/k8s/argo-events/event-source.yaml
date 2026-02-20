@@ -1,0 +1,49 @@
+# event-source.yaml
+# EventSource de Argo Events para recibir webhooks de GitHub.
+#
+# IMPORTANTE: Este archivo es una PLANTILLA.
+# El backend genera uno por usuario con los campos {{USER_ID}} sustituidos.
+# Ver backend/services/kubernetes.py → create_user_pipeline()
+#
+# El EventSource levanta un servidor HTTP en el pod que recibe los
+# webhooks de GitHub (push events) y los publica en el EventBus (NATS).
+#
+# Pre-requisitos:
+#   1. Argo Events instalado: https://argoproj.github.io/argo-events/installation/
+#   2. EventBus NATS desplegado en namespace argo-events:
+#      kubectl apply -n argo-events -f https://raw.githubusercontent.com/argoproj/argo-events/stable/examples/eventbus/native.yaml
+#
+# Aplica con: kubectl apply -f k8s/argo-events/event-source.yaml
+
+apiVersion: argoproj.io/v1alpha1
+kind: EventSource
+metadata:
+  # Nombre único por usuario: github-eventsource-{user_id}
+  name: github-eventsource-{{USER_ID}}
+  namespace: argo-events
+  labels:
+    app.kubernetes.io/managed-by: ml-platform
+    ml-platform/user-id: "{{USER_ID}}"
+spec:
+  # El EventBus NATS donde se publican los eventos
+  eventBusName: default
+
+  webhook:
+    # Nombre del evento (referenciado en el Sensor)
+    github-push-{{USER_ID}}:
+      # Puerto del servidor HTTP interno
+      port: "12000"
+      # Ruta del webhook (debe coincidir con la URL registrada en GitHub)
+      endpoint: /webhook/{{USER_ID}}
+      method: POST
+
+      # Filtrar solo eventos de tipo "push"
+      filter:
+        expression: "body.ref.startsWith('refs/heads/main') || body.ref.startsWith('refs/heads/master')"
+
+      # Validar la firma HMAC del webhook de GitHub
+      webhook:
+        secret:
+          # Secret creado por el backend al registrar el webhook
+          name: github-webhook-secret-{{USER_ID}}
+          key: secret

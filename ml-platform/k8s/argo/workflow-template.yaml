@@ -1,0 +1,458 @@
+# workflow-template.yaml
+# WorkflowTemplate "ml-auto-deploy" — el pipeline completo de la plataforma.
+#
+# DAG de steps:
+#   clone → detect → validate → smoke-test
+#          → preprocess → process → train
+#          → evaluate → check-metrics → deploy → notify
+#
+# Parámetros de entrada:
+#   repo-url   → URL del repositorio GitHub del usuario (HTTPS)
+#   user-id    → ID del usuario en la plataforma
+#
+# Pre-requisitos:
+#   - Secret "minio-credentials" en namespace "argo" con:
+#       MINIO_ENDPOINT, MINIO_USER, MINIO_PASSWORD
+#   - Secret "platform-secrets" en namespace "argo" con:
+#       BACKEND_INTERNAL_TOKEN  (para autenticar el notify al backend)
+#   - StorageClass con soporte ReadWriteOnce (la mayoría las tienen)
+#
+# Aplica con: kubectl apply -f k8s/argo/workflow-template.yaml
+
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: ml-auto-deploy
+  namespace: argo
+spec:
+  # ServiceAccount con permisos para crear recursos en "serving"
+  serviceAccountName: argo-workflow-sa
+
+  # Entrypoint: el DAG principal
+  entrypoint: ml-pipeline-dag
+
+  # Argumentos globales del workflow
+  arguments:
+    parameters:
+      - name: repo-url
+      - name: user-id
+
+  # PVC compartido entre todos los steps (5Gi para el repo + notebooks)
+  volumeClaimTemplates:
+    - metadata:
+        name: workspace
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 5Gi
+
+  # Variables de entorno de MinIO inyectadas en todos los steps
+  # (definidas como templates para reutilizar)
+  templates:
+
+    # ── DAG principal ──────────────────────────────────────────────────────────
+    - name: ml-pipeline-dag
+      dag:
+        tasks:
+
+          # 1. Clonar el repositorio del usuario
+          - name: clone
+            template: step-clone
+            arguments:
+              parameters:
+                - name: repo-url
+                  value: "{{workflow.parameters.repo-url}}"
+
+          # 2. Detectar framework (sklearn / pytorch) y escribir imagen runner
+          - name: detect
+            template: step-detect
+            dependencies: [clone]
+
+          # 3. Validar tags obligatorios en el notebook
+          - name: validate
+            template: step-validate
+            dependencies: [clone]
+
+          # 4. Smoke test: ejecutar notebook con epochs=1 para verificar que no explota
+          - name: smoke-test
+            template: step-smoke-test
+            dependencies: [detect, validate]
+            arguments:
+              parameters:
+                - name: runner-image
+                  value: "{{tasks.detect.outputs.parameters.runner-image}}"
+
+          # 5-8. Stages acumulativos del pipeline
+          - name: preprocess
+            template: step-execute-stage
+            dependencies: [smoke-test]
+            arguments:
+              parameters:
+                - name: stage
+                  value: preprocess
+                - name: runner-image
+                  value: "{{tasks.detect.outputs.parameters.runner-image}}"
+
+          - name: process
+            template: step-execute-stage
+            dependencies: [preprocess]
+            arguments:
+              parameters:
+                - name: stage
+                  value: process
+                - name: runner-image
+                  value: "{{tasks.detect.outputs.parameters.runner-image}}"
+
+          - name: train
+            template: step-execute-stage
+            dependencies: [process]
+            arguments:
+              parameters:
+                - name: stage
+                  value: train
+                - name: runner-image
+                  value: "{{tasks.detect.outputs.parameters.runner-image}}"
+
+          - name: evaluate
+            template: step-execute-stage
+            dependencies: [train]
+            arguments:
+              parameters:
+                - name: stage
+                  value: evaluate
+                - name: runner-image
+                  value: "{{tasks.detect.outputs.parameters.runner-image}}"
+
+          # 9. Verificar métricas contra umbrales del mlops.yaml
+          - name: check-metrics
+            template: step-check-metrics
+            dependencies: [evaluate]
+
+          # 10. Guardar modelo (save-model stage)
+          - name: save-model
+            template: step-execute-stage
+            dependencies: [check-metrics]
+            arguments:
+              parameters:
+                - name: stage
+                  value: save-model
+                - name: runner-image
+                  value: "{{tasks.detect.outputs.parameters.runner-image}}"
+
+          # 11. Desplegar el modelo en namespace "serving"
+          - name: deploy
+            template: step-deploy
+            dependencies: [save-model]
+
+          # 12. Notificar al backend con el resultado
+          - name: notify-success
+            template: step-notify
+            dependencies: [deploy]
+            arguments:
+              parameters:
+                - name: status
+                  value: "success"
+                - name: metrics
+                  value: "{{tasks.check-metrics.outputs.parameters.metrics}}"
+
+    # ── Templates de cada step ─────────────────────────────────────────────────
+
+    # STEP: clone
+    - name: step-clone
+      inputs:
+        parameters:
+          - name: repo-url
+      container:
+        image: alpine/git:2.43.0
+        command: [sh, -c]
+        args:
+          - |
+            echo "[clone] Clonando {{inputs.parameters.repo-url}} en /workspace/repo"
+            git clone --depth=1 {{inputs.parameters.repo-url}} /workspace/repo
+            echo "[clone] Clon completo."
+            ls /workspace/repo
+        volumeMounts:
+          - name: workspace
+            mountPath: /workspace
+
+    # STEP: detect — detecta framework y escribe la imagen runner en un output param
+    - name: step-detect
+      outputs:
+        parameters:
+          - name: runner-image
+            valueFrom:
+              path: /tmp/runner-image.txt
+      container:
+        image: tudockerhub/platform:latest
+        command: [sh, -c]
+        args:
+          - |
+            python /app/detector.py /workspace/repo/notebook.ipynb > /tmp/detect-output.txt
+            cat /tmp/detect-output.txt
+            # Extraer la imagen del output
+            grep '^IMAGE=' /tmp/detect-output.txt | cut -d'=' -f2 > /tmp/runner-image.txt
+            echo "[detect] Imagen runner: $(cat /tmp/runner-image.txt)"
+        volumeMounts:
+          - name: workspace
+            mountPath: /workspace
+
+    # STEP: validate — verifica tags obligatorios
+    - name: step-validate
+      container:
+        image: tudockerhub/platform:latest
+        command: [python, /app/validator.py, /workspace/repo/notebook.ipynb]
+        volumeMounts:
+          - name: workspace
+            mountPath: /workspace
+
+    # STEP: smoke-test — ejecuta el notebook con epochs=1 para comprobar que no falla
+    - name: step-smoke-test
+      inputs:
+        parameters:
+          - name: runner-image
+      container:
+        image: "{{inputs.parameters.runner-image}}"
+        command: [python, /app/executor.py]
+        args:
+          - --notebook
+          - /workspace/repo/notebook.ipynb
+          - --stage
+          - train
+          - --user-id
+          - "{{workflow.parameters.user-id}}"
+          - --params
+          - '{"epochs": 1, "learning_rate": 0.001, "test_size": 0.2}'
+        env:
+          - name: MINIO_ENDPOINT
+            valueFrom:
+              secretKeyRef:
+                name: minio-credentials
+                key: MINIO_ENDPOINT
+          - name: MINIO_USER
+            valueFrom:
+              secretKeyRef:
+                name: minio-credentials
+                key: MINIO_USER
+          - name: MINIO_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: minio-credentials
+                key: MINIO_PASSWORD
+        volumeMounts:
+          - name: workspace
+            mountPath: /workspace
+
+    # STEP: execute-stage — reutilizable para preprocess, process, train, evaluate, save-model
+    - name: step-execute-stage
+      inputs:
+        parameters:
+          - name: stage
+          - name: runner-image
+      container:
+        image: "{{inputs.parameters.runner-image}}"
+        command: [python, /app/executor.py]
+        args:
+          - --notebook
+          - /workspace/repo/notebook.ipynb
+          - --stage
+          - "{{inputs.parameters.stage}}"
+          - --user-id
+          - "{{workflow.parameters.user-id}}"
+          - --params
+          - "{{workflow.parameters.pipeline-params}}"
+        env:
+          - name: MINIO_ENDPOINT
+            valueFrom:
+              secretKeyRef:
+                name: minio-credentials
+                key: MINIO_ENDPOINT
+          - name: MINIO_USER
+            valueFrom:
+              secretKeyRef:
+                name: minio-credentials
+                key: MINIO_USER
+          - name: MINIO_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: minio-credentials
+                key: MINIO_PASSWORD
+        volumeMounts:
+          - name: workspace
+            mountPath: /workspace
+
+    # STEP: check-metrics — lee metrics.json y valida umbrales
+    - name: step-check-metrics
+      outputs:
+        parameters:
+          - name: metrics
+            valueFrom:
+              path: /tmp/metrics.json
+      container:
+        image: tudockerhub/platform:latest
+        command: [sh, -c]
+        args:
+          - |
+            # Descargar metrics.json de MinIO
+            python -c "
+            import sys
+            sys.path.insert(0, '/app')
+            import minio_client as mc
+            mc.download_file(
+                'platform-outputs',
+                '{{workflow.parameters.user-id}}/evaluate/metrics.json',
+                '/outputs/metrics/metrics.json'
+            )
+            "
+            # Validar métricas contra umbrales
+            python /app/metrics_reader.py \
+              --metrics /outputs/metrics/metrics.json \
+              --config  /workspace/repo/mlops.yaml | tail -1 > /tmp/metrics.json
+            echo "[check-metrics] Métricas: $(cat /tmp/metrics.json)"
+        env:
+          - name: MINIO_ENDPOINT
+            valueFrom:
+              secretKeyRef:
+                name: minio-credentials
+                key: MINIO_ENDPOINT
+          - name: MINIO_USER
+            valueFrom:
+              secretKeyRef:
+                name: minio-credentials
+                key: MINIO_USER
+          - name: MINIO_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: minio-credentials
+                key: MINIO_PASSWORD
+        volumeMounts:
+          - name: workspace
+            mountPath: /workspace
+
+    # STEP: deploy — crea Deployment + Service + Ingress en namespace "serving"
+    - name: step-deploy
+      resource:
+        action: apply
+        # Manifiesto generado inline con los valores del workflow
+        manifest: |
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: model-serving-{{workflow.parameters.user-id}}
+            namespace: serving
+            labels:
+              app: model-serving
+              ml-platform/user-id: "{{workflow.parameters.user-id}}"
+          spec:
+            replicas: 1
+            selector:
+              matchLabels:
+                app: model-serving-{{workflow.parameters.user-id}}
+            template:
+              metadata:
+                labels:
+                  app: model-serving-{{workflow.parameters.user-id}}
+              spec:
+                containers:
+                  - name: serving
+                    image: tudockerhub/serving:latest
+                    ports:
+                      - containerPort: 8000
+                    env:
+                      - name: USER_ID
+                        value: "{{workflow.parameters.user-id}}"
+                      - name: MINIO_ENDPOINT
+                        valueFrom:
+                          secretKeyRef:
+                            name: minio-credentials
+                            key: MINIO_ENDPOINT
+                      - name: MINIO_USER
+                        valueFrom:
+                          secretKeyRef:
+                            name: minio-credentials
+                            key: MINIO_USER
+                      - name: MINIO_PASSWORD
+                        valueFrom:
+                          secretKeyRef:
+                            name: minio-credentials
+                            key: MINIO_PASSWORD
+                    readinessProbe:
+                      httpGet:
+                        path: /health
+                        port: 8000
+                      initialDelaySeconds: 10
+                      periodSeconds: 5
+                    livenessProbe:
+                      httpGet:
+                        path: /health
+                        port: 8000
+                      initialDelaySeconds: 30
+                      periodSeconds: 10
+                    resources:
+                      requests:
+                        memory: "512Mi"
+                        cpu: "250m"
+                      limits:
+                        memory: "2Gi"
+                        cpu: "1"
+          ---
+          apiVersion: v1
+          kind: Service
+          metadata:
+            name: model-serving-{{workflow.parameters.user-id}}
+            namespace: serving
+          spec:
+            selector:
+              app: model-serving-{{workflow.parameters.user-id}}
+            ports:
+              - protocol: TCP
+                port: 80
+                targetPort: 8000
+          ---
+          apiVersion: networking.k8s.io/v1
+          kind: Ingress
+          metadata:
+            name: model-serving-{{workflow.parameters.user-id}}
+            namespace: serving
+            annotations:
+              nginx.ingress.kubernetes.io/rewrite-target: /predict
+          spec:
+            ingressClassName: nginx
+            rules:
+              - host: api.tuplataforma.com
+                http:
+                  paths:
+                    - path: /predict/{{workflow.parameters.user-id}}
+                      pathType: Prefix
+                      backend:
+                        service:
+                          name: model-serving-{{workflow.parameters.user-id}}
+                          port:
+                            number: 80
+
+    # STEP: notify — llama al backend para actualizar el estado del pipeline
+    - name: step-notify
+      inputs:
+        parameters:
+          - name: status
+          - name: metrics
+      container:
+        image: curlimages/curl:8.7.1
+        command: [sh, -c]
+        args:
+          - |
+            curl -s -X POST http://ml-platform-backend.default.svc.cluster.local:8000/internal/notify \
+              -H "Content-Type: application/json" \
+              -H "Authorization: Bearer ${BACKEND_INTERNAL_TOKEN}" \
+              -d '{
+                "user_id":  "{{workflow.parameters.user-id}}",
+                "status":   "{{inputs.parameters.status}}",
+                "metrics":  {{inputs.parameters.metrics}},
+                "endpoint": "https://api.tuplataforma.com/predict/{{workflow.parameters.user-id}}"
+              }'
+        env:
+          - name: BACKEND_INTERNAL_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: platform-secrets
+                key: BACKEND_INTERNAL_TOKEN
